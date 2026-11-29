@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -245,6 +246,68 @@ func TestConnectionWait(t *testing.T) {
 			case <-time.After(time.Second):
 				t.Fatal("request did not stop after release or cancellation")
 			}
+		})
+	}
+}
+
+func TestRetryConnection(t *testing.T) {
+	for _, method := range []string{http.MethodGet, http.MethodPut} {
+		t.Run(method, func(t *testing.T) {
+			const sockets = 4
+			type connKey struct{}
+			idle := make(chan net.Conn, sockets)
+			release := make(chan struct{})
+			var warm sync.WaitGroup
+			var attempts atomic.Int32
+			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/warm" {
+					idle <- r.Context().Value(connKey{}).(net.Conn)
+					<-release
+				} else {
+					attempts.Add(1)
+				}
+				w.Header().Set("Content-Length", "0")
+				w.WriteHeader(http.StatusOK)
+			}))
+			server.Config.ConnContext = func(ctx context.Context, conn net.Conn) context.Context {
+				return context.WithValue(ctx, connKey{}, conn)
+			}
+			server.Start()
+			defer server.Close()
+
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			key := aws.DeriveKey(server.URL, "access", "secret", "us-east-1", "s3")
+			for range sockets {
+				warm.Go(func() {
+					res, err := doSigned(ctx, key, http.MethodGet, server.URL+"/warm", nil)
+					if assert.NoError(t, err) {
+						assert.NoError(t, res.Body.Close())
+					}
+				})
+			}
+			conns := make([]net.Conn, 0, sockets)
+			for range sockets {
+				select {
+				case conn := <-idle:
+					conns = append(conns, conn)
+				case <-ctx.Done():
+					close(release)
+					warm.Wait()
+					t.Fatal("could not fill the connection pool")
+				}
+			}
+			close(release)
+			warm.Wait()
+			for _, conn := range conns {
+				require.NoError(t, conn.Close())
+			}
+
+			res, err := doSigned(ctx, key, method, server.URL+"/target", nil)
+			require.NoError(t, err)
+			defer res.Body.Close()
+			assert.Equal(t, http.StatusOK, res.StatusCode)
+			assert.EqualValues(t, 1, attempts.Load())
 		})
 	}
 }

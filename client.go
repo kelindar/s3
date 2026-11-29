@@ -22,6 +22,13 @@ var defaultClient = newClient(func(addr string) (net.Conn, error) {
 	return fasthttp.DialTimeout(addr, 2*time.Second)
 })
 
+// The retry client never returns a socket to its idle pool.
+var freshClient = func() *fasthttp.Client {
+	client := newClient(defaultClient.Dial)
+	client.Transport = transport{fresh: true}
+	return client
+}()
+
 func newClient(dial fasthttp.DialFunc) *fasthttp.Client {
 	return &fasthttp.Client{
 		ReadTimeout:               60 * time.Second,
@@ -86,11 +93,11 @@ func acquireConn(ctx context.Context, host *fasthttp.HostClient, connectionClose
 	}
 }
 
-type transport struct{}
+type transport struct{ fresh bool }
 
-func (transport) RoundTrip(host *fasthttp.HostClient, req *fasthttp.Request, res *fasthttp.Response) (bool, error) {
+func (t transport) RoundTrip(host *fasthttp.HostClient, req *fasthttp.Request, res *fasthttp.Response) (bool, error) {
 	body := req.UserValue("s3.body").(*responseBody)
-	conn, err := acquireConn(body.ctx, host, req.ConnectionClose())
+	conn, err := acquireConn(body.ctx, host, t.fresh || req.ConnectionClose())
 	if err != nil {
 		return false, err
 	}
@@ -142,7 +149,7 @@ func (transport) RoundTrip(host *fasthttp.HostClient, req *fasthttp.Request, res
 	}
 	body.stream = res.BodyStream()
 	body.complete = body.stream == nil || res.Header.ContentLength() == 0
-	body.discard = req.ConnectionClose() || res.ConnectionClose()
+	body.discard = t.fresh || req.ConnectionClose() || res.ConnectionClose()
 	return false, nil
 }
 
@@ -283,7 +290,11 @@ func doObject(ctx context.Context, key *aws.SigningKey, method, bucket, object s
 	return flakyFast(ctx, req)
 }
 
-func doFastRequest(ctx context.Context, fastReq *fasthttp.Request) (*response, error) {
+func doFastRequest(ctx context.Context, req *fasthttp.Request) (*response, error) {
+	return doRequest(ctx, defaultClient, req)
+}
+
+func doRequest(ctx context.Context, client *fasthttp.Client, fastReq *fasthttp.Request) (*response, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -296,7 +307,7 @@ func doFastRequest(ctx context.Context, fastReq *fasthttp.Request) (*response, e
 	fastReq.SetUserValue("s3.body", res.Body)
 	// Request cleanup must not close the response body owned by the caller.
 	defer fastReq.RemoveUserValue("s3.body")
-	switch err := defaultClient.Do(fastReq, fastRes); {
+	switch err := client.Do(fastReq, fastRes); {
 	case err != nil:
 		_ = res.Body.Close()
 		return nil, requestError(ctx, err)
@@ -320,13 +331,17 @@ func flakyFast(ctx context.Context, req *fasthttp.Request) (*response, error) {
 		attempts = 4
 	}
 
+	client := defaultClient
 	for attempt := 1; ; attempt++ {
-		res, err := doFastRequest(ctx, req)
+		res, err := doRequest(ctx, client, req)
 		switch {
 		case attempt == attempts || (err == nil && res.StatusCode != 500 && res.StatusCode != 503):
 			return res, err
 		case res != nil:
 			_ = res.Body.Close()
+		}
+		if errors.Is(err, fasthttp.ErrConnectionClosed) {
+			client = freshClient
 		}
 		if !read {
 			continue
