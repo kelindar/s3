@@ -322,10 +322,10 @@ func flakyFast(ctx context.Context, req *fasthttp.Request) (*response, error) {
 
 	for attempt := 1; ; attempt++ {
 		res, err := doFastRequest(ctx, req)
-		if attempt == attempts || (err == nil && res.StatusCode != 500 && res.StatusCode != 503) {
+		switch {
+		case attempt == attempts || (err == nil && res.StatusCode != 500 && res.StatusCode != 503):
 			return res, err
-		}
-		if res != nil {
+		case res != nil:
 			_ = res.Body.Close()
 		}
 		if !read {

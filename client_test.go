@@ -1,6 +1,7 @@
 package s3
 
 import (
+	"cmp"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -249,17 +250,17 @@ func TestConnectionWait(t *testing.T) {
 }
 
 func TestReadRetries(t *testing.T) {
-	for _, test := range []struct {
-		name       string
+	tests := map[string]struct {
 		failures   int32
 		wantTries  int32
 		wantStatus int
 	}{
-		{"recovers after two disconnects", 2, 3, http.StatusOK},
-		{"stops after four disconnects", 4, 4, 0},
-		{"does not retry not found", 0, 1, http.StatusNotFound},
-	} {
-		t.Run(test.name, func(t *testing.T) {
+		"recovers after two disconnects": {failures: 2, wantTries: 3, wantStatus: http.StatusOK},
+		"stops after four disconnects":   {failures: 4, wantTries: 4},
+		"does not retry not found":       {wantTries: 1, wantStatus: http.StatusNotFound},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
 			var attempts atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				if attempts.Add(1) <= test.failures {
@@ -269,7 +270,7 @@ func TestReadRetries(t *testing.T) {
 					}
 					return
 				}
-				w.WriteHeader(test.wantStatus)
+				w.WriteHeader(cmp.Or(test.wantStatus, http.StatusOK))
 			}))
 			defer server.Close()
 
