@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"sync"
@@ -313,12 +314,31 @@ func doFastRequest(ctx context.Context, fastReq *fasthttp.Request) (*response, e
 }
 
 func flakyFast(ctx context.Context, req *fasthttp.Request) (*response, error) {
-	res, err := doFastRequest(ctx, req)
-	if err == nil && res.StatusCode != 500 && res.StatusCode != 503 {
-		return res, nil
+	read := req.Header.IsGet() || req.Header.IsHead()
+	attempts := 2
+	if read {
+		attempts = 4
 	}
-	if res != nil {
-		_ = res.Body.Close()
+
+	for attempt := 1; ; attempt++ {
+		res, err := doFastRequest(ctx, req)
+		if attempt == attempts || (err == nil && res.StatusCode != 500 && res.StatusCode != 503) {
+			return res, err
+		}
+		if res != nil {
+			_ = res.Body.Close()
+		}
+		if !read {
+			continue
+		}
+
+		delay := 100 * time.Millisecond << (attempt - 1)
+		timer := time.NewTimer(delay + rand.N(delay))
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		}
 	}
-	return doFastRequest(ctx, req)
 }

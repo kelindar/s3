@@ -248,6 +248,45 @@ func TestConnectionWait(t *testing.T) {
 	}
 }
 
+func TestReadRetries(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		failures   int32
+		wantTries  int32
+		wantStatus int
+	}{
+		{"recovers after two disconnects", 2, 3, http.StatusOK},
+		{"stops after four disconnects", 4, 4, 0},
+		{"does not retry not found", 0, 1, http.StatusNotFound},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var attempts atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if attempts.Add(1) <= test.failures {
+					conn, _, err := w.(http.Hijacker).Hijack()
+					if assert.NoError(t, err) {
+						_ = conn.Close()
+					}
+					return
+				}
+				w.WriteHeader(test.wantStatus)
+			}))
+			defer server.Close()
+
+			key := aws.DeriveKey(server.URL, "access", "secret", "us-east-1", "s3")
+			res, err := doSigned(t.Context(), key, http.MethodGet, server.URL, nil)
+			assert.Equal(t, test.wantTries, attempts.Load())
+			if test.wantStatus == 0 {
+				assert.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			defer res.Body.Close()
+			assert.Equal(t, test.wantStatus, res.StatusCode)
+		})
+	}
+}
+
 func TestClient(t *testing.T) {
 	t.Run("lost conditional response", func(t *testing.T) {
 		for name, condition := range map[string]Condition{"create": IfNoneMatch("*"), "replace": IfMatch("old")} {
