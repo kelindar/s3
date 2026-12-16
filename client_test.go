@@ -41,6 +41,51 @@ func doSigned(ctx context.Context, key *aws.SigningKey, method, uri string, body
 	return flakyFast(ctx, req)
 }
 
+// Serve a fixed response without measuring a server or socket scheduling.
+type benchmarkConn struct{ net.Conn }
+
+func (benchmarkConn) SetReadDeadline(time.Time) error  { return nil }
+func (benchmarkConn) SetWriteDeadline(time.Time) error { return nil }
+func (benchmarkConn) Write(p []byte) (int, error)      { return len(p), nil }
+func (benchmarkConn) Read(p []byte) (int, error) {
+	return copy(p, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"), nil
+}
+
+func BenchmarkRoundTrip(b *testing.B) {
+	previous := defaultClient
+	defaultClient = newClient(func(string) (net.Conn, error) {
+		conn, peer := net.Pipe()
+		b.Cleanup(func() { peer.Close() })
+		return benchmarkConn{conn}, nil
+	})
+	defer func() {
+		defaultClient.CloseIdleConnections()
+		defaultClient = previous
+	}()
+
+	key := aws.DeriveKey("http://localhost", "access", "secret", "us-east-1", "s3")
+	for _, test := range []struct {
+		name string
+		ctx  context.Context
+	}{
+		{"background", context.Background()},
+		{"cancelable", b.Context()},
+	} {
+		b.Run(test.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				res, err := doObject(test.ctx, key, http.MethodGet, "bucket", "object", nil)
+				if err != nil {
+					b.Fatal(err)
+				}
+				if err := res.Body.Close(); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkRequest(b *testing.B) {
 	for _, object := range []string{"object", "folder/a b+%&☃"} {
 		b.Run(object, func(b *testing.B) {

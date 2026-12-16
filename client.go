@@ -2,7 +2,6 @@ package s3
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -46,26 +45,28 @@ type connLease struct {
 	release func(bool)
 }
 
+func leaseConn(host *fasthttp.HostClient, timeout time.Duration, connectionClose bool) (connLease, error) {
+	conn, err := host.AcquireConn(timeout, connectionClose)
+	if err != nil {
+		return connLease{}, err
+	}
+	return connLease{Conn: conn.Conn(), release: func(discard bool) {
+		if discard {
+			host.CloseConn(conn)
+			return
+		}
+		host.ReleaseConn(conn)
+	}}, nil
+}
+
 func acquireConn(ctx context.Context, host *fasthttp.HostClient, connectionClose bool) (connLease, error) {
 	var timeout time.Duration
 	if deadline, ok := ctx.Deadline(); ok {
 		timeout = time.Until(deadline)
 	}
-	acquire := func() (connLease, error) {
-		conn, err := host.AcquireConn(timeout, connectionClose)
-		if err != nil {
-			return connLease{}, err
-		}
-		return connLease{Conn: conn.Conn(), release: func(discard bool) {
-			if discard {
-				host.CloseConn(conn)
-				return
-			}
-			host.ReleaseConn(conn)
-		}}, nil
-	}
-	if ctx.Done() == nil {
-		return acquire()
+	done := ctx.Done()
+	if done == nil {
+		return leaseConn(host, timeout, connectionClose)
 	}
 
 	// Dialing may block before a connection exists to interrupt. A cancelled
@@ -76,10 +77,10 @@ func acquireConn(ctx context.Context, host *fasthttp.HostClient, connectionClose
 	}
 	ready := make(chan result)
 	go func() {
-		conn, err := acquire()
+		conn, err := leaseConn(host, timeout, connectionClose)
 		select {
 		case ready <- result{conn, err}:
-		case <-ctx.Done():
+		case <-done:
 			if conn.release != nil {
 				conn.release(true)
 			}
@@ -88,7 +89,7 @@ func acquireConn(ctx context.Context, host *fasthttp.HostClient, connectionClose
 	select {
 	case res := <-ready:
 		return res.conn, res.err
-	case <-ctx.Done():
+	case <-done:
 		return connLease{}, ctx.Err()
 	}
 }
@@ -104,10 +105,10 @@ func (t transport) RoundTrip(host *fasthttp.HostClient, req *fasthttp.Request, r
 	body.conn = conn
 	body.host = host
 	if body.ctx.Done() != nil {
-		body.cancelDone = make(chan struct{})
+		body.cancelDone.Add(1)
 		body.stop = context.AfterFunc(body.ctx, func() {
-			_ = conn.Close()
-			close(body.cancelDone)
+			_ = body.conn.Close()
+			body.cancelDone.Done()
 		})
 	}
 	if err := body.ctx.Err(); err != nil {
@@ -174,13 +175,13 @@ func (h responseHeader) Get(name string) string {
 type responseBody struct {
 	response   *fasthttp.Response
 	stream     io.Reader
-	buffer     bytes.Reader
+	buffer     []byte
 	ctx        context.Context
 	conn       connLease
 	host       *fasthttp.HostClient
 	reader     *bufio.Reader
 	stop       func() bool
-	cancelDone chan struct{}
+	cancelDone sync.WaitGroup
 	complete   bool
 	discard    bool
 	closed     atomic.Bool
@@ -201,8 +202,11 @@ func (b *responseBody) Read(p []byte) (int, error) {
 		return 0, b.ctx.Err()
 	case b.stream != nil:
 		n, err = b.stream.Read(p)
+	case len(b.buffer) == 0:
+		err = io.EOF
 	default:
-		n, err = b.buffer.Read(p)
+		n = copy(p, b.buffer)
+		b.buffer = b.buffer[n:]
 	}
 	if err != nil {
 		err = requestError(b.ctx, err)
@@ -228,8 +232,12 @@ func (b *responseBody) Close() error {
 		b.closed.Store(true)
 
 		// Join a running callback before the connection can reenter the pool.
-		if b.stop != nil && !b.stop() {
-			<-b.cancelDone
+		if b.stop != nil {
+			if b.stop() {
+				b.cancelDone.Done()
+			} else {
+				b.cancelDone.Wait()
+			}
 		}
 		locked := b.readLock.TryLock()
 		if !locked {
@@ -319,7 +327,7 @@ func doRequest(ctx context.Context, client *fasthttp.Client, fastReq *fasthttp.R
 	res.ContentLength = int64(fastRes.Header.ContentLength())
 	res.Header = responseHeader{fastRes}
 	if res.Body.stream == nil {
-		res.Body.buffer.Reset(fastRes.Body())
+		res.Body.buffer = fastRes.Body()
 	}
 	return res, nil
 }
@@ -340,6 +348,9 @@ func flakyFast(ctx context.Context, req *fasthttp.Request) (*response, error) {
 		case res != nil:
 			_ = res.Body.Close()
 		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		if errors.Is(err, fasthttp.ErrConnectionClosed) {
 			client = freshClient
 		}
@@ -348,11 +359,12 @@ func flakyFast(ctx context.Context, req *fasthttp.Request) (*response, error) {
 		}
 
 		delay := 100 * time.Millisecond << (attempt - 1)
-		timer := time.NewTimer(delay + rand.N(delay))
+		timer := fasthttp.AcquireTimer(delay + rand.N(delay))
 		select {
 		case <-timer.C:
+			fasthttp.ReleaseTimer(timer)
 		case <-ctx.Done():
-			timer.Stop()
+			fasthttp.ReleaseTimer(timer)
 			return nil, ctx.Err()
 		}
 	}
