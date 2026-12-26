@@ -69,7 +69,7 @@ func (m *Server) handlePutObject(w http.ResponseWriter, r *http.Request, key str
 		m.mutex.Unlock()
 		m.writeErrorResponse(w, "NoSuchKey", "The specified key does not exist", http.StatusNotFound)
 		return
-	case match != "" && current.ETag != match:
+	case match != "" && match != current.ETag && match != strings.Trim(current.ETag, `"`):
 		m.mutex.Unlock()
 		m.writeErrorResponse(w, "PreconditionFailed", "If-Match condition failed", http.StatusPreconditionFailed)
 		return
@@ -120,7 +120,7 @@ func (m *Server) fastPut(ctx *fasthttp.RequestCtx, key string) {
 		m.mutex.Unlock()
 		m.fastError(ctx, "NoSuchKey", "The specified key does not exist", http.StatusNotFound)
 		return
-	case len(match) != 0 && string(match) != current.ETag:
+	case len(match) != 0 && string(match) != current.ETag && string(match) != strings.Trim(current.ETag, `"`):
 		m.mutex.Unlock()
 		m.fastError(ctx, "PreconditionFailed", "If-Match condition failed", http.StatusPreconditionFailed)
 		return

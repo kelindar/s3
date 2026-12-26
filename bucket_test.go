@@ -295,6 +295,14 @@ func TestBucketOpenRange(t *testing.T) {
 	assert.ErrorIs(t, err, context.Canceled)
 }
 
+func TestIfMatch(t *testing.T) {
+	for _, tag := range []string{`"abc-2"`, "abc-2"} {
+		header := make(http.Header)
+		require.NoError(t, IfMatch(tag)(header))
+		assert.Equal(t, "abc-2", header.Get("If-Match"))
+	}
+}
+
 func TestBucketWriteIf(t *testing.T) {
 	const bucket = "test-bucket"
 	mockServer := mock.New(bucket, "us-east-1")
