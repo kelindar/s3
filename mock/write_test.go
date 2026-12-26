@@ -336,6 +336,7 @@ func TestFastPutConditions(t *testing.T) {
 		status                         int
 	}{
 		{"match", "file", generateETag([]byte("before")), "", http.StatusOK},
+		{"bare", "file", strings.Trim(generateETag([]byte("before")), `"`), "", http.StatusOK},
 		{"stale", "file", "stale", "", http.StatusPreconditionFailed},
 		{"missing", "missing", "stale", "", http.StatusNotFound},
 		{"create", "missing", "", "*", http.StatusOK},

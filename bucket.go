@@ -101,7 +101,14 @@ func validateCondition(header http.Header) error {
 }
 
 // IfMatch writes only while the object's ETag matches etag.
+// It accepts quoted or bare S3 ETags and sends the bare value.
 func IfMatch(etag string) Condition {
+	if len(etag) > 2 && etag[0] == '"' && etag[len(etag)-1] == '"' {
+		bare := etag[1 : len(etag)-1]
+		if bare != "*" && !strings.ContainsAny(bare, "\" ,\t") {
+			etag = bare
+		}
+	}
 	return func(header http.Header) error {
 		if etag == "" {
 			return errors.New("empty ETag")
