@@ -26,6 +26,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/kelindar/s3"
 	"github.com/kelindar/s3/aws"
@@ -510,4 +511,28 @@ func TestServer(t *testing.T) {
 		postRequests := mockServer.GetRequestsWithMethod("POST")
 		assert.True(t, len(postRequests) >= 2) // S3 Select + multipart initiate
 	})
+}
+
+func TestLoggedStream(t *testing.T) {
+	server := New("test-bucket", "us-east-1")
+	defer server.Close()
+	handle := server.fastHandler()
+	put := func(body io.Reader) int {
+		var ctx fasthttp.RequestCtx
+		ctx.Request.SetRequestURI("http://localhost/test-bucket/item")
+		ctx.Request.Header.SetMethod(http.MethodPut)
+		ctx.Request.SetBodyStream(body, -1)
+		handle(&ctx)
+		return ctx.Response.StatusCode()
+	}
+
+	require.Equal(t, http.StatusBadRequest, put(io.MultiReader(strings.NewReader("partial"), iotest.ErrReader(io.ErrUnexpectedEOF))))
+	assert.False(t, server.ObjectExists("item"))
+	require.Equal(t, http.StatusOK, put(strings.NewReader("complete")))
+	log := server.GetRequestLog()
+	require.Len(t, log, 1)
+	assert.Equal(t, "complete", string(log[0].Body))
+	object, ok := server.GetObject("item")
+	require.True(t, ok)
+	assert.Equal(t, "complete", string(object.Content))
 }

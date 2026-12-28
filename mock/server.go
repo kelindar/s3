@@ -522,7 +522,20 @@ func writeXMLFields(w io.Writer, root string, fields ...string) error {
 }
 
 func (m *Server) fastHandler() fasthttp.RequestHandler {
-	fallback := fasthttpadaptor.NewFastHTTPHandler(m)
+	adapt := fasthttpadaptor.NewFastHTTPHandler(m)
+	fallback := func(ctx *fasthttp.RequestCtx) {
+		// The net/http adapter calls PostBody, which cannot report stream
+		// errors. Finish reading before logging or committing an upload.
+		if ctx.Request.BodyStream() != nil {
+			var body bytes.Buffer
+			if err := ctx.Request.BodyWriteTo(&body); err != nil {
+				m.fastError(ctx, "IncompleteBody", "Failed to read request body", http.StatusBadRequest)
+				return
+			}
+			ctx.Request.SetBodyRaw(body.Bytes())
+		}
+		adapt(ctx)
+	}
 	return func(ctx *fasthttp.RequestCtx) {
 		if !m.noLogging.Load() {
 			fallback(ctx)
